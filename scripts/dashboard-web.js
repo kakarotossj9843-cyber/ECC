@@ -33,6 +33,14 @@ const { readHooksConfig } = require('./lib/hooks-config');
 const { getClaudeDir } = require('./lib/utils');
 const { openBrowser } = require('./lib/platform-launch');
 
+let _pkg_version;
+function getPkgVersion() {
+  if (_pkg_version) return _pkg_version;
+  try { _pkg_version = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || ''; }
+  catch { _pkg_version = ''; }
+  return _pkg_version;
+}
+
 const DEFAULT_HOST = '127.0.0.1';
 
 function resolveDashboardHost(env = process.env) {
@@ -190,6 +198,7 @@ function renderHTML(data) {
   const ho = JSON.stringify(data.hooks).replace(/</g, '\\u003c');
   const ll = JSON.stringify(LANG).replace(/</g, '\\u003c');
   const lc = JSON.stringify(LANG_KEYS);
+  const ver = JSON.stringify(getPkgVersion());
 
   /* eslint-disable no-useless-escape */
   return `<!DOCTYPE html>
@@ -431,7 +440,7 @@ function renderHTML(data) {
 <div class="header">
   <div class="brand" id="brand-link">
     <div class="logo">E</div>
-    <h1><span id="t-title">ECC Capabilities</span> <span class="ver">v2.0.0-rc.1</span></h1>
+    <h1><span id="t-title">ECC Capabilities</span> <span class="ver">v${ver.replace(/"/g,'')}</span></h1>
   </div>
   <div class="header-center"></div>
   <div class="header-right">
@@ -465,7 +474,7 @@ function renderHTML(data) {
 <div class="footer">
   <a href="https://github.com/affaan-m/ECC" target="_blank">github.com/affaan-m/ECC</a>
   <span class="dt"></span>
-  <span>ECC v2.0.0-rc.1</span>
+  <span>ECC v${ver.replace(/"/g,'')}</span>
   <span class="dt"></span>
   <span id="t-contribution">Contribution to ECC</span>
   <span class="dt"></span>
@@ -830,6 +839,31 @@ document.addEventListener('keydown', e => { if((e.metaKey||e.ctrlKey)&&e.key==='
 // Init
 setLang(lang);
 handleRoute();
+
+// Live reload via SSE
+(function() {
+  var es = new EventSource('/api/events');
+  var dot = document.getElementById('nav-ct-activity');
+  es.onmessage = function(e) {
+    if (e.data !== 'reload') return;
+    fetch('/api/data')
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        if (!data || !data.agents) return;
+        AGENTS.length = 0; data.agents.forEach(function(a) { AGENTS.push(a); });
+        SKILLS.length = 0; data.skills.forEach(function(s) { SKILLS.push(s); });
+        COMMANDS.length = 0; data.commands.forEach(function(c) { COMMANDS.push(c); });
+        RULES.length = 0; data.rules.forEach(function(r) { RULES.push(r); });
+        MCPS.length = 0; data.mcps.forEach(function(m) { MCPS.push(m); });
+        HOOKS.length = 0; data.hooks.forEach(function(h) { HOOKS.push(h); });
+        if (!location.hash || location.hash === '#/') renderMain();
+        else handleRoute();
+        if (dot) { dot.textContent = 'live'; dot.style.color = 'var(--green)'; setTimeout(function() { dot.style.color = ''; }, 1200); }
+      })
+      .catch(function() {});
+  };
+  es.onerror = function() { es.close(); };
+})();
 </script>
 <script>
 (function () {
@@ -981,6 +1015,36 @@ function loadDashboardData(root) {
   };
 }
 
+// --- In-memory cache with fs.watch invalidation ---
+let _dataCache = null;
+let _sseClients = [];
+
+function notifySseClients() {
+  const msg = `data: reload\n\n`;
+  for (let i = _sseClients.length - 1; i >= 0; i--) {
+    try { _sseClients[i].write(msg); } catch { _sseClients.splice(i, 1); }
+  }
+}
+
+function setupWatcher(root) {
+  const watchDirs = ['agents', 'skills', 'commands', 'rules', 'hooks', 'mcp-configs'].map(d => path.join(root, d));
+  for (const dir of watchDirs) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      fs.watch(dir, { recursive: true }, () => {
+        _dataCache = null;
+        notifySseClients();
+      });
+    } catch { /* fs.watch may not support recursive on all platforms */ }
+  }
+}
+
+function cachedLoadData(root) {
+  if (_dataCache) return _dataCache;
+  _dataCache = loadDashboardData(root);
+  return _dataCache;
+}
+
 function defaultReportError(message, error) {
   console.error(message, error);
 }
@@ -1018,6 +1082,22 @@ function createDashboardServer({
       return sendJson(res, 400, { error: 'Bad request' });
     }
 
+    if (url.pathname === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(': connected\n\n');
+      _sseClients.push(res);
+      req.once('close', () => {
+        const idx = _sseClients.indexOf(res);
+        if (idx !== -1) _sseClients.splice(idx, 1);
+      });
+      return;
+    }
+
     if (url.pathname === '/api/activity') {
       let entries;
       try {
@@ -1036,7 +1116,7 @@ function createDashboardServer({
     if (url.pathname === '/api/data') {
       let data;
       try {
-        data = loadData(root);
+        data = loadData === loadDashboardData ? cachedLoadData(root) : loadData(root);
       } catch (error) {
         reportDashboardFailure(
           reportError,
@@ -1050,7 +1130,8 @@ function createDashboardServer({
 
     let html;
     try {
-      html = render(loadData(root));
+      const d = loadData === loadDashboardData ? cachedLoadData(root) : loadData(root);
+      html = render(d);
     } catch (error) {
       reportDashboardFailure(
         reportError,
@@ -1097,10 +1178,11 @@ function openDashboardInBrowser(url) {
 const server = createDashboardServer();
 
 if (require.main === module) {
+  setupWatcher(ROOT);
   listenDashboardServer(server, { port: PORT, host: HOST, onListening: () => {
     const displayHost = HOST.includes(':') ? `[${HOST}]` : HOST;
     const dashboardUrl = `http://${displayHost}:${PORT}`;
-    console.log(`\n    ECC Capabilities  →  ${dashboardUrl}\n`);
+    console.log(`\n    ECC Capabilities  →  ${dashboardUrl}  [live mode on]\n`);
     openDashboardInBrowser(dashboardUrl);
   } });
 }
